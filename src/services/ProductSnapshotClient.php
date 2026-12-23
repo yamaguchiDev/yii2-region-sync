@@ -57,7 +57,12 @@ class ProductSnapshotClient
         ]);
     }
 
-    private function request($path, array $query)
+    public function fetchPhotoManifest(int $itemId): array
+    {
+        return $this->request('regions/export-data/get-product-photo-manifest', ['itemId'=>$itemId], false);
+    }
+
+    private function request($path, array $query, $followRedirects = true)
     {
         $module = Yii::$app->getModule('regionsync');
         $url = rtrim($module->apiHost, '/') . '/' . ltrim($path, '/') . '?' . http_build_query($query);
@@ -65,7 +70,7 @@ class ProductSnapshotClient
             ->setMethod('GET')
             ->setUrl($this->signedRequest($url, $path))
             ->addHeaders(['Accept' => 'application/json', 'User-Agent' => 'YamaguchiRegionSync/1.0'])
-            ->addOptions(['timeout' => 60, 'connectTimeout' => 10])
+            ->addOptions(['timeout' => 60, 'connectTimeout' => 10, CURLOPT_FOLLOWLOCATION => $followRedirects])
             ->send();
 
         if (!$response->isOk) {

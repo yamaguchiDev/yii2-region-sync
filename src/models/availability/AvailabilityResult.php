@@ -30,7 +30,7 @@ class AvailabilityResult
     /** @var string Статус наличия */
     public $availability = self::AVAILABILITY_NO;
 
-    /** @var int|null Количество (если 1–2 шт — показываем, иначе null) */
+    /** @var int|null Количество для уточнения (ровно 2 шт., иначе null). */
     public $value;
 
     /** @var bool Есть ли тест-драйв/шоу-рум */
@@ -52,6 +52,18 @@ class AvailabilityResult
             return 0;
         }
         return $this->quantity > 0 ? $this->quantity : $this->moscowQuantity;
+    }
+
+    /** City-only title: Moscow delivery must not look like stock in the selected city. */
+    public function getCityTitle(): string
+    {
+        if (in_array($this->availability, [self::AVAILABILITY_UNKNOWN, self::AVAILABILITY_DISCONTINUED, self::AVAILABILITY_PREORDER], true)) {
+            return $this->getTitle();
+        }
+        if ($this->quantity > 0) {
+            return $this->availability === self::AVAILABILITY_CHECK ? 'Уточняйте по телефону' : 'Есть в наличии';
+        }
+        return $this->hasTestDrive ? 'Витринный образец' : 'Нет в наличии';
     }
 
     public function toArray(): array
@@ -76,7 +88,7 @@ class AvailabilityResult
             case self::AVAILABILITY_UNKNOWN:    return 'Уточняйте наличие';
             case self::AVAILABILITY_DISCONTINUED: return 'Снят с производства';
             case self::AVAILABILITY_PREORDER:     return 'Предзаказ';
-            // Мало товара (1–2 шт) — уточняйте наличие
+            // Ровно 2 шт. — уточняйте наличие; 1 шт. считается обычным наличием.
             case self::AVAILABILITY_CHECK:        return 'Уточняйте по телефону';
         }
 

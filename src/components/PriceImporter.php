@@ -14,6 +14,10 @@ class PriceImporter
 
     public function importForSite(array $site)
     {
+        $module = Yii::$app->getModule('regionsync');
+        if (!$module->importDonorPrices) {
+            return ['status'=>'ok','updated'=>0,'skipped'=>'local_price_source'];
+        }
         $client = $this->getHttpClient();
         $url = $site['url'] ?? $site['host']; // Поддержка старого и нового формата
         $errors = [];
@@ -69,7 +73,7 @@ class PriceImporter
                 );
 
                 $publishedAffectedRows = 0;
-                if (array_key_exists('published', $item)) {
+                if ($module->importPricePublication && array_key_exists('published', $item)) {
                     $publishedAffectedRows = $this->updatePublishedByItemId($item['itemId'], $item['published']);
                     $publishedUpdated += $publishedAffectedRows;
                 }

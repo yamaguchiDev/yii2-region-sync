@@ -26,7 +26,7 @@ use Yii;
  */
 class AvailabilityCalculator
 {
-    /** Показывать уточнение, если осталось ровно 2 шт; 1 шт выводится как обычное наличие. */
+    /** Regional policy: one item is in stock; exactly two require confirmation (unless excluded). */
     const QUANTITY_SHOW_MIN = 2;
     const QUANTITY_SHOW_MAX = 2;
 
@@ -115,15 +115,15 @@ class AvailabilityCalculator
             return $data;
         }
 
-        // 1. Проверяем снятие с производства и предзаказ через goods
-        //    Эти данные синхронизируются через существующий ImportController
-        $data['isDiscontinued'] = $this->getIsDiscontinued($itemId);
+        // 1. Prefer flags from the availability snapshot. Legacy receivers fall back to local goods.
+        $flags = $this->getSourceFlags($itemId);
+        $data['isDiscontinued'] = $flags !== null ? (bool)$flags['discontinued'] : $this->getIsDiscontinued($itemId);
         if ($data['isDiscontinued']) {
             $result->availability = AvailabilityResult::AVAILABILITY_DISCONTINUED;
             return $data;
         }
 
-        $data['isPreorder'] = $this->getIsPreorder($itemId);
+        $data['isPreorder'] = $flags !== null ? (bool)$flags['is_preorder'] : $this->getIsPreorder($itemId);
         if ($data['isPreorder']) {
             $result->availability = AvailabilityResult::AVAILABILITY_PREORDER;
             return $data;
@@ -139,7 +139,7 @@ class AvailabilityCalculator
         $data['sumOnShowroom'] = $sumShowroom;
         $result->showroomQuantity = $sumShowroom;
 
-        // 4. Устанавливаем точное значение, если товара мало (1–2 шт)
+        // 4. Региональное правило: уточнение только при остатке ровно 2 шт.
         if ($sum >= self::QUANTITY_SHOW_MIN && $sum <= self::QUANTITY_SHOW_MAX) {
             $result->value = $sum;
         }
@@ -152,6 +152,9 @@ class AvailabilityCalculator
         // 6. Если мало товара — статус «уточняйте»
         if ($result->availability === AvailabilityResult::AVAILABILITY_ON_MAIN && $result->value !== null) {
             $result->availability = AvailabilityResult::AVAILABILITY_CHECK;
+        }
+        if ($sum > 0 && !is_array($itemId) && !empty($flags['low_stock_as_available'])) {
+            $result->availability = AvailabilityResult::AVAILABILITY_ON_MAIN;
         }
 
         // 7. Есть ли шоу-рум / тест-драйв
@@ -166,6 +169,40 @@ class AvailabilityCalculator
         }
 
         return $data;
+    }
+
+    private function getSourceFlags($itemId): ?array
+    {
+        $schema = Yii::$app->db->getTableSchema('{{%new_storage_item}}');
+        if (!$schema || !isset($schema->columns['discontinued'], $schema->columns['is_preorder'], $schema->columns['low_stock_as_available'])) {
+            return null;
+        }
+        $ids = array_values(array_unique(array_map('intval', (array)$itemId)));
+        $rows = (new \yii\db\Query())->select(['discontinued', 'is_preorder', 'low_stock_as_available'])
+            ->from('{{%new_storage_item}}')->where(['item_id' => $ids])->all();
+        if (count($rows) !== count($ids)) {
+            return null;
+        }
+        $flags = ['discontinued' => 0, 'is_preorder' => 0, 'low_stock_as_available' => 0];
+        foreach ($rows as $row) {
+            foreach ($flags as $key => $value) {
+                if ($row[$key] === null) {
+                    return null;
+                }
+                $flags[$key] = max($value, (int)$row[$key]);
+            }
+        }
+        return $flags;
+    }
+
+    private function getStockCityId(int $geoCityId): int
+    {
+        $schema = Yii::$app->db->getTableSchema('{{%new_storage_city}}');
+        if (!isset($schema->columns['loc_city_id'])) {
+            return $geoCityId;
+        }
+        return (int)(new \yii\db\Query())->select('loc_city_id')->from('{{%new_storage_city}}')
+            ->where(['geo_city_id' => $geoCityId])->scalar() ?: $geoCityId;
     }
 
     /**
@@ -232,7 +269,7 @@ class AvailabilityCalculator
             // Регион: основные склады этого города
             $query->andWhere([
                 'sp.type_code'   => StoragePlace::TYPE_CODE_MAIN,
-                'sp.geo_city_id' => $geoCityId,
+                'sp.geo_city_id' => $this->getStockCityId($geoCityId),
             ]);
         }
 
@@ -257,7 +294,7 @@ class AvailabilityCalculator
             ->where([
                 'spp.item_id'    => $itemId,
                 'sp.type_code'   => StoragePlace::TYPE_CODE_SHOWROOM,
-                'sp.geo_city_id' => $geoCityId,
+                'sp.geo_city_id' => $this->getStockCityId($geoCityId),
                 'sp.closed' => 0,
             ])
             ->andWhere(['>', 'spp.quantity', 0]);
@@ -295,7 +332,7 @@ class AvailabilityCalculator
     private function getCacheKey($itemId, int $geoCityId, int $pointForSaleId = null): string
     {
         $ids = implode(',', (array)$itemId);
-        return "availability:v2:{$ids}:{$geoCityId}:" . ($pointForSaleId === null ? 'city' : $pointForSaleId);
+        return "availability:v4:{$ids}:{$geoCityId}:" . ($pointForSaleId === null ? 'city' : $pointForSaleId);
     }
 
     private function getFromCache(string $key): ?AvailabilityResult

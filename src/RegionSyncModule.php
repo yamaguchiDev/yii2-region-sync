@@ -39,6 +39,18 @@ class RegionSyncModule extends Module
     /** @var bool Отключается для проверок изменяемых остатков без кэша. */
     public $useAvailabilityCache = true;
 
+    /** Per-site photo profile. Include 'modern' only on sites with the images table. */
+    public $photoGalleries = ['legacy'];
+    public $photoWebroot = '@app/web';
+    /** Set a JournalImporter config in the consuming site's console profile to enable journal import. */
+    public $journalImporter;
+    /** Set to false where prices are supplied by a local currency feed. */
+    public $importDonorPrices = true;
+    public $importPricePublication = true;
+
+    /** @var array site_key aliases for the donor's storage_city.system_name. */
+    public $siteCityAliases = ['spb' => 'piter'];
+
     /**
      * @inheritdoc
      */
@@ -49,6 +61,7 @@ class RegionSyncModule extends Module
         if (\Yii::$app instanceof \yii\console\Application) {
             $this->controllerNamespace = 'yamaguchi\regionsync\commands';
             $this->controllerMap['product'] = \yamaguchi\regionsync\commands\ProductCommand::class;
+            $this->controllerMap['journal'] = \yamaguchi\regionsync\commands\JournalCommand::class;
         }
 
         // инициализация модуля
@@ -92,9 +105,13 @@ class RegionSyncModule extends Module
         if (substr($host, -4) === '.loc') {
             $domains[] = substr($host, 0, -4) . '.ru';
         }
+        $cityMatch = ['or', 'city.system_name = site.site_key'];
+        foreach ($this->siteCityAliases as $siteKey => $cityKey) {
+            $cityMatch[] = ['and', ['site.site_key' => $siteKey], ['city.system_name' => $cityKey]];
+        }
         $ids = (new \yii\db\Query())->select('city.geo_city_id')->distinct()
             ->from(['site' => '{{%sites}}'])
-            ->innerJoin(['city' => '{{%new_storage_city}}'], 'city.system_name = site.site_key')
+            ->innerJoin(['city' => '{{%new_storage_city}}'], $cityMatch)
             ->where(['site.domain' => $domains])->column();
         return count($ids) === 1 ? (int)$ids[0] : null;
     }

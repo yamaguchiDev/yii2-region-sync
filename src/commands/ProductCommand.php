@@ -11,6 +11,17 @@ use yamaguchi\regionsync\services\NewProductImportService;
 
 class ProductCommand extends Controller
 {
+    /** Compare one gallery by itemId. Pass 0 for dryRun to apply. */
+    public function actionPhotos($itemId, $dryRun = 1)
+    {
+        if (!filter_var($itemId,FILTER_VALIDATE_INT,['options'=>['min_range'=>1]]) || !in_array((string)$dryRun,['0','1'],true)) return ExitCode::USAGE;
+        try {
+            $report=(new \yamaguchi\regionsync\services\ProductPhotoSync())->sync((int)$itemId,(string)$dryRun==='0');
+            $this->stdout(json_encode($report,JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES).PHP_EOL);
+            return empty($report['missing'])?ExitCode::OK:ExitCode::DATAERR;
+        } catch (\Throwable $e) {$this->stderr('Photo sync failed: '.$e->getMessage().PHP_EOL);return ExitCode::DATAERR;}
+    }
+
     /** Dry-run by default; pass 0 as second argument to import one new product. */
     public function actionImportMissing($itemId, $dryRun = 1)
     {

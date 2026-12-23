@@ -76,9 +76,30 @@ class AvailabilitySyncService
             return ['success' => false, 'message' => 'Некорректный snapshot наличия для города', 'counts' => []];
         }
         $placeIds = [];
+        $stockCityId = (int)($data['storage_city']['loc_city_id'] ?? 0) ?: $this->geoCityId;
+        $hasFlags = ($data['availabilitySchemaVersion'] ?? 1) >= 2;
+        if ($hasFlags) {
+            $schema = Yii::$app->db->getTableSchema('{{%new_storage_item}}');
+            $citySchema = Yii::$app->db->getTableSchema('{{%new_storage_city}}');
+            if (!isset($schema->columns['discontinued'], $schema->columns['is_preorder'], $schema->columns['low_stock_as_available'], $citySchema->columns['loc_city_id'])) {
+                return ['success' => false, 'message' => 'Apply migration m261029_140000_availability_source_metadata', 'counts' => []];
+            }
+            if (!isset($data['availability_flags']) || !is_array($data['availability_flags'])) {
+                return ['success' => false, 'message' => 'Snapshot has no availability flags', 'counts' => []];
+            }
+            foreach ($data['availability_flags'] as $flag) {
+                if (!isset($flag['item_id'], $flag['discontinued'], $flag['is_preorder'], $flag['low_stock_as_available'])
+                    || (int)$flag['item_id'] <= 0
+                    || !in_array($flag['discontinued'], [0, 1, '0', '1'], true)
+                    || !in_array($flag['is_preorder'], [0, 1, '0', '1'], true)
+                    || !in_array($flag['low_stock_as_available'], [0, 1, '0', '1'], true)) {
+                    return ['success' => false, 'message' => 'Invalid availability flags', 'counts' => []];
+                }
+            }
+        }
         foreach ($data['storage_place'] as $place) {
             if (empty($place['place_id']) || !isset($place['geo_city_id'])
-                || ((int)$place['geo_city_id'] !== $this->geoCityId && (int)$place['place_id'] !== 5514)) {
+                || ((int)$place['geo_city_id'] !== $stockCityId && (int)$place['place_id'] !== 5514)) {
                 return ['success' => false, 'message' => 'Склад не относится к запрошенному городу', 'counts' => []];
             }
             $placeIds[(int)$place['place_id']] = true;
@@ -96,9 +117,12 @@ class AvailabilitySyncService
         try {
             $counts['new_storage_place']         = $this->upsertStoragePlaces($data['storage_place'] ?? []);
             $counts['new_storage_item']          = $this->upsertStorageItems($data['storage_item'] ?? []);
+            if ($hasFlags) {
+                $counts['availability_flags'] = $this->upsertAvailabilityFlags($data['availability_flags']);
+            }
             // API exports only positive quantities. Missing rows mean zero, including Moscow delivery stock.
             $scope = (new \yii\db\Query())->select('place_id')->from('{{%new_storage_place}}')
-                ->where(['or', ['geo_city_id' => $this->geoCityId], ['place_id' => 5514]])->column();
+                ->where(['or', ['geo_city_id' => [$this->geoCityId, $stockCityId]], ['place_id' => 5514]])->column();
             Yii::$app->db->createCommand()->update('{{%new_storage_place_product}}', ['quantity' => 0],
                 ['place_id' => $scope])->execute();
             $counts['new_storage_place_product'] = $this->upsertStoragePlaceProducts($data['storage_place_product'] ?? []);
@@ -257,6 +281,22 @@ class AvailabilitySyncService
         return $count;
     }
 
+    private function upsertAvailabilityFlags(array $flags): int
+    {
+        Yii::$app->db->createCommand()->update('{{%new_storage_item}}', [
+            'discontinued' => null, 'is_preorder' => null, 'low_stock_as_available' => null,
+        ])->execute();
+        foreach ($flags as $flag) {
+            Yii::$app->db->createCommand('INSERT INTO {{%new_storage_item}} (item_id, discontinued, is_preorder, low_stock_as_available)
+                VALUES (:id,:discontinued,:preorder,:low)
+                ON DUPLICATE KEY UPDATE discontinued=VALUES(discontinued), is_preorder=VALUES(is_preorder), low_stock_as_available=VALUES(low_stock_as_available)', [
+                ':id' => (int)$flag['item_id'], ':discontinued' => (int)$flag['discontinued'],
+                ':preorder' => (int)$flag['is_preorder'], ':low' => (int)$flag['low_stock_as_available'],
+            ])->execute();
+        }
+        return count($flags);
+    }
+
     /**
      * Upsert new_storage_place_product
      * @param array[] $products
@@ -359,6 +399,12 @@ class AvailabilitySyncService
             ':geo_location_name' => $city['geo_location_name'] ?? null,
             ':system_name'       => $city['system_name'] ?? null,
         ])->execute();
+        $schema = Yii::$app->db->getTableSchema('{{%new_storage_city}}');
+        if (isset($schema->columns['loc_city_id'])) {
+            Yii::$app->db->createCommand()->update('{{%new_storage_city}}', [
+                'loc_city_id' => (int)($city['loc_city_id'] ?? 0) ?: (int)$city['geo_city_id'],
+            ], ['geo_city_id' => (int)$city['geo_city_id']])->execute();
+        }
     }
 }
 

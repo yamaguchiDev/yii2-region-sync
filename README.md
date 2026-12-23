@@ -1,6 +1,8 @@
 # Yii2 Region Sync
 
-Модуль синхронизирует цены, наличие и полный snapshot товара с основного сайта Yamaguchi.
+Модуль синхронизирует товары, фотографии, цены и наличие с основного сайта Yamaguchi, а также импортирует статьи журнала в региональный проект.
+
+**[Импорт журнала: возможности, настройка проекта и команды](JOURNAL-IMPORT.md)**
 
 ## Требования
 
@@ -31,7 +33,45 @@
 php yii migrate --migrationPath=@vendor/yamaguchi/yii2-region-sync/src/migrations --interactive=0
 ```
 
+## Журнал: создание новых статей и восстановление изображений
+
+Скопируйте [examples/journal-project.php](examples/journal-project.php) в `config/regionsync-journal.php` приложения. В **консольную** конфигурацию модуля `regionsync` добавьте `'journalImporter' => require __DIR__.'/regionsync-journal.php'`. Без этой настройки импорт отключён. В профиле задаются каталог изображений, маршрут, тип статьи, тип владельца фото и публикация (по умолчанию черновик). Базовый сервис рассчитан на таблицы `news`, `new_url`, `new_image`, `news_category`, `category_for_news` и учитывает `db.tablePrefix`. Для другой схемы укажите в профиле свой класс-наследник `JournalImporter`. Источник и ключ берутся из `apiHost`/`apiSecret` модуля.
+
+**Уникальность — точный `url.alias` пакета → локальный `new_url.alias`**, включая выключенные адреса. Нет адреса — создать статью, получить новый локальный ID и привязать к нему URL, фото и рубрики. Единственный адрес ожидаемого маршрута, указывающий на статью нужного типа, — `exists`, без перезаписи. Дубли, другой маршрут, регистр, совпавший только по collation БД, или битая связь — конфликт. Заголовок может меняться или повторяться; ID донора нужен только для загрузки. Смена alias считается новым адресом: если это переименование, согласуйте соответствие до запуска. Для конкурентной записи вне импортёра уникальность `new_url.alias` должна обеспечивать БД проекта.
+
+```bash
+php yii regionsync/journal/file runtime/article-426.json                # preview
+php yii regionsync/journal/file runtime/article-426.json apply new      # добавить, если нет
+php yii regionsync/journal/walk preview new 0 first 60 3
+php yii regionsync/journal/walk apply new 0 first 60 3
+php yii regionsync/journal/walk preview photos 0 first 60 3             # затем apply photos
+```
+
+`walk <preview|apply> <new|photos> <cursor> <pass> <delay> <limit>` последовательно получает `get-journal-ids` и `get-journal-snapshot` из `regions/export-data/` по HMAC. По умолчанию 3 статьи, 2 секунды перед HTTP-запросом и 60 секунд между страницами. Пакеты хранятся в `@runtime/regionsync-journal/`; оставьте то же имя прохода для применения проверенных данных или задайте новое для свежей выгрузки. При ошибке команда останавливается; возобновите с последнего выведенного `cursor`. `file` читает доверенный локальный пакет `journal-article/1`; HTML статьи редакционный и не очищается. `photos` восстанавливает недостающие файлы и привязки существующей статьи, пропускает отсутствующую (`missing`) и не заменяет конфликтующие изображения.
+
 ## Товары
+
+### Точечная синхронизация фото (контракт region.product-photos/1)
+
+На доноре требуется `modules/regions/services/ProductPhotoManifest.php` и action `get-product-photo-manifest` в `ExportDataController`. `GET /regions/export-data/get-product-photo-manifest?itemId=5823` подписывается тем же HMAC, что и snapshot. Метод отдаёт индекс опубликованного товара с SHA-256, размером и относительным путём оригиналов, без бинарных данных. Несколько владельцев itemId у опубликованных товаров — 409. Пропущенный у донора файл помечается `exists:false`.
+
+В конфигурации `regionsync` конкретного магазина:
+
+```php
+'photoGalleries' => ['legacy', 'modern'], // по умолчанию только legacy; modern требует таблицу images
+'photoWebroot' => '@app/web',
+'importDonorPrices' => false,          // для UZ: PriceImporter не должен писать RUB в UZS
+'importPricePublication' => false,     // если импортируете цены, публикацией всё равно управляет сайт
+```
+
+```bash
+php yii regionsync/product/photos 5823     # план: files, bytes, insert, update, missing
+php yii regionsync/product/photos 5823 0   # применить план для существующего товара
+```
+
+Идентификация по положительному `itemId`, проверяются также владельцы остальных вариантов. Файлы запрашиваются отдельно с того же `apiHost`, только при различии хеша либо отсутствии локального оригинала. Позиции обычной галереи обновляются отдельно от файлов. Исходные ID не записываются в качестве локальных. Эта команда не удаляет отсутствующие на RU строки, не переносит позиции смешанной видео/фотогалереи и не сбрасывает производные пресеты сайта. Проверяйте превью витрины после замены оригинала. `missing` означает, что соответствующая запись пропущена; другие полные записи обрабатываются. Запускайте один импорт на товар одновременно. Для проверки пакета: `php tests/ProductPhotoSync.php /path/to/consumer/vendor` (PDO SQLite).
+
+Флаги `importDonorPrices` и `importPricePublication` действуют именно для `PriceImporter`. Полный `sync-one`/`sync-all` имеет другой контракт и **не является** заменой `photos` на сайтах с местными ценами и валютой. В существующих установках оба ценовых флага по умолчанию `true`, чтобы сохранить прежнее поведение.
 
 Админ-страница регионального сайта: `/regionsync/dashboard/index` (для локального
 OpenServer с корнем домена вместо webroot: `/web/regionsync/dashboard/index`).
@@ -93,6 +133,24 @@ Web endpoint `/regionsync/import/sync-one` сохранён для сущест�
 HTTP 404 на новый endpoint.
 
 ## Проверка
+
+### Наличие: контракт v2
+
+Донор отдаёт свежие остатки, `storage_city.loc_city_id` и `availability_flags`
+для всего каталога (включая товары без остатков): `discontinued`, `is_preorder`,
+`low_stock_as_available`. Перед использованием применить миграцию
+`m261029_140000_availability_source_metadata` и выполнить `availability/sync <geoCityId>`.
+Модуль хранит эти признаки в `new_storage_item`, не перезаписывая `goods`.
+`AvailabilityResult::getCityTitle()` возвращает только городское наличие;
+`getTitle()` также учитывает доставку из Москвы. `quantity` и `moscowQuantity`
+содержат раздельные остатки. Региональный `check` — ровно 2 шт. с исключениями
+категорий донора; 1 шт. отображается как «Есть в наличии». Кэш `availability:v4`.
+Для сайта с `site_key=spb` используется город донора `system_name=piter`
+через `RegionSyncModule::$siteCityAliases`.
+
+Интеграционные проверки находятся в региональном проекте, `tests/suites/availability`,
+и запускаются через `php tests/run.php availability` (Codeception на PHP 8.1,
+изолированные сценарии регионального Yii на PHP 7.2).
 
 ```bash
 php tests/run.php
