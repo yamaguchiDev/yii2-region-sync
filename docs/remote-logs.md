@@ -11,8 +11,8 @@
 Только HTTPS. По умолчанию функционал отключён, без настроенного хеша доступа нет.
 Донорские `apiToken`/`apiSecret` не используются для авторизации логов.
 
-Без параметров — `data.sources`: имя, назначение, доступность, поддержка
-фильтра маршрута. Локальные пути в ответ не включаются.
+Без параметров — `data.sources`: имя, назначение, доступность, формат и
+поддержка фильтра маршрута. Локальные пути в ответ не включаются.
 
 Параметры:
 
@@ -24,13 +24,20 @@
 - `request_id`: 32 строчных hex-символа, для событий с префиксом RequestContext.
 
 Ответ: `request_id` текущего API-запроса и `data`.
-При чтении файла `data` содержит `file`, `events` (новые первыми),
+При чтении лога `data` содержит `file`, `events` (новые первыми),
 `window_bytes`, `truncated`, `filter`. ID исходного ошибочного запроса находится
 в `events[].request_id`, это не ID запроса API.
 
+Для явно настроенного источника `format => 'json'` ответ содержит
+`data.file`, `data.format: "json"` и весь разобранный отчёт в `data.document`.
+Поддерживаются объекты и массивы до 1 МиБ. `limit` относится к логам;
+фильтры событий для JSON не поддерживаются.
+
 Коды: 400 — параметры/неподдерживаемый фильтр; 401 — авторизация;
-403 — HTTP вместо HTTPS; 404 — отключено или источник недоступен;
-405 — метод кроме GET; 503 — ошибка чтения/конфигурации.
+403 — HTTP вместо HTTPS; 404 `disabled` — доступ отключён,
+404 `source_unavailable` — источник отсутствует или недоступен;
+405 — метод кроме GET; 413 — размер отчёта больше лимита;
+422 — пустой или некорректный JSON; 503 — ошибка чтения/конфигурации.
 Ответы запрещено кэшировать (`Cache-Control: no-store`).
 При TLS-терминации на прокси приложение должно корректно определять HTTPS
 через доверенные настройки инфраструктуры; проверка HTTPS не отключается.
@@ -54,7 +61,10 @@ JSONL распознаётся по отдельным JSON-объектам, т
 
 1. Обновить пакет до версии с этим функционалом.
 2. Скопировать `examples/remote-logs-project.php` в `config/remote-logs.php`.
-   В списке `sources` указать существующие журналы конкретного приложения.
+   В списке `sources` указать существующие журналы и отчёты конкретного приложения.
+   В примере `sourceRoot` ограничивает реальные пути файлов каталогом `@runtime`,
+   в том числе при наличии символических ссылок. Добавляйте JSON-отчёты, которые
+   предназначены для диагностики и не содержат секретов или персональных данных.
 3. В **web-конфигурацию существующего модуля** добавить:
 
 ```php
@@ -114,7 +124,8 @@ php vendor/yamaguchi/yii2-region-sync/bin/query-logs.php --init https://site.exa
 
 ```text
 php vendor/yamaguchi/yii2-region-sync/bin/query-logs.php
-php vendor/yamaguchi/yii2-region-sync/bin/query-logs.php app.log
+php vendor/yamaguchi/yii2-region-sync/bin/query-logs.php app.log --limit=10
+php vendor/yamaguchi/yii2-region-sync/bin/query-logs.php availability-item-audit.json
 php vendor/yamaguchi/yii2-region-sync/bin/query-logs.php app.log "/order/ajax/set-checkout-form"
 php vendor/yamaguchi/yii2-region-sync/bin/query-logs.php app.log "/product/admin/update?id=123"
 ```

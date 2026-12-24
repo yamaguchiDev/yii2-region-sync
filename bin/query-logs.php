@@ -11,7 +11,7 @@ require_once dirname(__DIR__) . '/src/services/logs/RemoteLogsClient.php';
 use yamaguchi\regionsync\services\logs\DiagnosticLogs;
 use yamaguchi\regionsync\services\logs\RemoteLogsClient;
 
-$usage = "Usage: php vendor/yamaguchi/yii2-region-sync/bin/query-logs.php [file [\"/route[?id=123]\" | trace_id]]\n"
+$usage = "Usage: php vendor/yamaguchi/yii2-region-sync/bin/query-logs.php [file [\"/route[?id=123]\" | trace_id] [--limit=10]]\n"
     . "       php vendor/yamaguchi/yii2-region-sync/bin/query-logs.php --init https://site.example/regionsync/logs\n";
 try {
     if (($argv[1] ?? null) === '--help') {
@@ -25,18 +25,26 @@ try {
             . "Deploy only the server file. Keep the client file on this workstation.\n");
         exit(0);
     }
-    if ($argc > 3 || (isset($argv[1]) && !DiagnosticLogs::isName($argv[1]))) {
+    $args = array_slice($argv, 1);
+    $limit = 100;
+    if (isset($args[1]) && strpos(end($args), '--limit=') === 0) {
+        if (!preg_match('/\A--limit=([1-9][0-9]?|100)\z/', array_pop($args), $match)) {
+            throw new \InvalidArgumentException($usage);
+        }
+        $limit = (int)$match[1];
+    }
+    if (count($args) > 2 || (isset($args[0]) && !DiagnosticLogs::isName($args[0]))) {
         throw new \InvalidArgumentException($usage);
     }
     $parameters = [];
-    if (isset($argv[1])) {
-        $parameters = ['file' => $argv[1], 'limit' => 100];
+    if (isset($args[0])) {
+        $parameters = ['file' => $args[0], 'limit' => $limit];
     }
-    if (isset($argv[2])) {
-        if (DiagnosticLogs::isTrace($argv[2])) {
-            $parameters['trace_id'] = $argv[2];
+    if (isset($args[1])) {
+        if (DiagnosticLogs::isTrace($args[1])) {
+            $parameters['trace_id'] = $args[1];
         } else {
-            $parts = explode('?', $argv[2], 2);
+            $parts = explode('?', $args[1], 2);
             if (!DiagnosticLogs::isRoute($parts[0])
                 || (isset($parts[1]) && !preg_match('/\Aid=([1-9][0-9]{0,18})\z/', $parts[1], $match))) {
                 throw new \InvalidArgumentException($usage);

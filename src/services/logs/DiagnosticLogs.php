@@ -9,12 +9,18 @@ namespace yamaguchi\regionsync\services\logs;
 final class DiagnosticLogs
 {
     private $sources;
+    private $root;
     const WINDOW_BYTES = 131072;
     const FILTER_WINDOW_BYTES = 2097152;
+    const JSON_MAX_BYTES = 1048576;
 
-    public function __construct(array $sources)
+    public function __construct(array $sources, ?string $root = null)
     {
         $this->sources = $sources;
+        $this->root = $root === null ? null : realpath($root);
+        if ($root !== null && ($this->root === false || !is_dir($this->root))) {
+            throw new \RuntimeException('Source directory unavailable.');
+        }
     }
 
     public static function isName($value): bool
@@ -45,7 +51,23 @@ final class DiagnosticLogs
         }
         $path = $this->sources[$name]['path'];
         // Only explicitly configured individual files, never caller-supplied paths/globs.
-        return is_string($path) && !is_link($path) && is_file($path) && is_readable($path) ? $path : null;
+        if (!is_string($path) || is_link($path) || !is_file($path) || !is_readable($path)) {
+            return null;
+        }
+        $resolved = realpath($path);
+        if ($resolved === false) {
+            return null;
+        }
+        if ($this->root !== null) {
+            $prefix = rtrim($this->root, '/\\') . DIRECTORY_SEPARATOR;
+            $inside = DIRECTORY_SEPARATOR === '\\'
+                ? strncasecmp($resolved, $prefix, strlen($prefix)) === 0
+                : strpos($resolved, $prefix) === 0;
+            if (!$inside) {
+                return null;
+            }
+        }
+        return $resolved;
     }
 
     public function catalog(): array
@@ -56,11 +78,38 @@ final class DiagnosticLogs
                 $result[] = [
                     'file' => $name, 'topic' => $source['topic'] ?? $name,
                     'available' => $this->path($name) !== null,
+                    'format' => $source['format'] ?? 'log',
                     'route_filter' => !empty($source['routeFilter']),
                 ];
             }
         }
         return $result;
+    }
+
+    public function read(string $file, int $limit = 20, array $filter = []): array
+    {
+        if (($this->sources[$file]['format'] ?? 'log') !== 'json') {
+            return $this->recent($file, $limit, $filter);
+        }
+        if ($filter) {
+            throw new \InvalidArgumentException('Event filters are not supported for JSON reports.');
+        }
+        $path = $this->path($file);
+        if ($path === null) {
+            throw new \OutOfBoundsException('Report unavailable.');
+        }
+        $text = @file_get_contents($path, false, null, 0, self::JSON_MAX_BYTES + 1);
+        if ($text === false) {
+            throw new \RuntimeException('Cannot read report.');
+        }
+        if (strlen($text) > self::JSON_MAX_BYTES) {
+            throw new \LengthException('Report exceeds byte limit.');
+        }
+        $document = json_decode($text, false, 32);
+        if (json_last_error() !== JSON_ERROR_NONE || (!is_array($document) && !is_object($document))) {
+            throw new \DomainException('Report must be a complete JSON object or array.');
+        }
+        return ['file' => $file, 'format' => 'json', 'document' => $document];
     }
 
     public function recent(string $file, int $limit = 20, array $filter = []): array

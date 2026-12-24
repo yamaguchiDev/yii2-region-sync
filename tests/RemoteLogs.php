@@ -63,10 +63,15 @@ try {
     $token = 'rlog_' . str_repeat('a', 64);
     $trace = str_repeat('b', 32);
     $source = $directory . '/app.log';
+    $reportPath = $directory . '/availability-item-audit.json';
+    $auditDocument = '{"geo_city_ids":[70033],"items":[{"itemId":137,"reason":"absent_from_snapshots"}],"formats":{}}';
+    file_put_contents($reportPath, $auditDocument);
     $sources = [
         'app.log' => ['path' => $source, 'topic' => 'Fixture', 'routeFilter' => true],
         'missing.log' => ['path' => $directory . '/absent.log'],
         'payment.jsonl' => ['path' => $directory . '/payment.jsonl'],
+        'availability-item-audit.json' => ['path' => $reportPath, 'format' => 'json'],
+        'outside.json' => ['path' => __FILE__, 'format' => 'json'],
     ];
     $request = $app->request;
     $request->setPathInfo('cart/site/add');
@@ -89,10 +94,12 @@ try {
         'time' => '2026-12-24T11:00:00+03:00', 'trace_id' => $trace, 'event' => 'payment_failed',
         'token' => 'PRIVATE_TOKEN', 'customer' => ['phone' => 'PRIVATE_PHONE'],
     ]) . "\n");
-    $reader = new DiagnosticLogs($sources);
+    $reader = new DiagnosticLogs($sources, $directory);
     $catalog = $reader->catalog();
     logsAssert($catalog[0]['available'] && !$catalog[1]['available'], 'Catalog reports configured source availability');
     logsAssert(strpos(json_encode($catalog), $directory) === false, 'Catalog does not expose filesystem paths');
+    logsAssert($catalog[3]['format'] === 'json' && $catalog[3]['available'] && !$catalog[4]['available'],
+        'Configured JSON report is visible; sources outside the allowed root are unavailable');
     $events = $reader->recent('app.log', 100)['events'];
     logsAssert(count($events) === 2 && $events[0]['undefined_symbol'] === 'quantity', 'Yii multiline events, newest first');
     logsAssert($events[1]['location'] === 'modules/cart/Cart.php:71'
@@ -113,7 +120,7 @@ try {
     logsThrows(function () use ($reader) { $reader->recent('payment.jsonl', 1, ['route' => '/cart/site/add']); }, 'Unsupported route filter rejected');
     logsThrows(function () use ($reader) { $reader->recent('app.log', 101); }, 'Oversized limit rejected');
     $module = $app->getModule('regionsync');
-    $module->remoteLogs = ['enabled' => true, 'tokenHashes' => [hash('sha256', $token)], 'sources' => $sources];
+    $module->remoteLogs = ['enabled' => true, 'tokenHashes' => [hash('sha256', $token)], 'sources' => $sources, 'sourceRoot' => $directory];
     $call = function (array $query = []) use ($app, $request) {
         $request->setQueryParams($query);
         $app->response->headers->removeAll();
@@ -122,6 +129,8 @@ try {
     $request->headers->removeAll();
     $call();
     logsAssert($app->response->statusCode === 401, 'Missing authorization rejected');
+    $call(['file' => 'availability-item-audit.json']);
+    logsAssert($app->response->statusCode === 401, 'Report requires authentication too');
     $request->headers->set('Authorization', 'Bearer rlog_' . str_repeat('c', 64));
     $call();
     logsAssert($app->response->statusCode === 401, 'Wrong project token rejected');
@@ -135,9 +144,9 @@ try {
     logsAssert($app->response->statusCode === 403, 'Unencrypted HTTP rejected');
     $request->secure = true;
     $result = $call();
-    logsAssert($app->response->statusCode === 200 && count($result['data']['sources']) === 3
+    logsAssert($app->response->statusCode === 200 && count($result['data']['sources']) === 5
         && $app->response->headers->get('Cache-Control') === 'no-store', 'Authenticated catalog and no-store response');
-    foreach ([['file' => ['app.log']], ['limit' => '101'], ['limit' => []], ['file' => '../app.log'],
+    foreach ([['file' => ['app.log']], ['limit' => '101'], ['limit' => []], ['file' => '../app.log'], ['file' => $reportPath],
         ['route' => '/cart/site/add'], ['file' => 'app.log', 'trace_id' => []], ['token' => $token],
         ['file' => 'app.log', 'id' => '42'], ['file' => 'app.log', 'route' => []]] as $query) {
         $call($query);
@@ -147,9 +156,25 @@ try {
     logsAssert($app->response->statusCode === 404, 'Unavailable API source is 404');
     $result = $call(['file' => 'app.log', 'route' => '/cart/site/add', 'id' => '42', 'limit' => '100']);
     logsAssert($app->response->statusCode === 200 && count($result['data']['events']) === 1, 'Real module route returns filtered diagnostics');
+    $report = $call(['file' => 'availability-item-audit.json', 'limit' => '1']);
+    logsAssert($app->response->statusCode === 200 && $report['data']['format'] === 'json'
+        && json_encode($report['data']['document']) === $auditDocument, 'Complete JSON is returned without applying an event limit');
+    $call(['file' => 'outside.json']);
+    logsAssert($app->response->statusCode === 404, 'Files outside the allowed root cannot be returned');
+    $call(['file' => 'availability-item-audit.json', 'trace_id' => $trace]);
+    logsAssert($app->response->statusCode === 400, 'Event filters rejected for JSON reports');
+    file_put_contents($reportPath, '');
+    $invalid = $call(['file' => 'availability-item-audit.json']);
+    logsAssert($app->response->statusCode === 422 && $invalid['data']['error'] === 'invalid_json_report', 'Empty or incomplete report rejected');
+    file_put_contents($reportPath, str_repeat(' ', DiagnosticLogs::JSON_MAX_BYTES) . $auditDocument);
+    $oversize = $call(['file' => 'availability-item-audit.json']);
+    logsAssert($app->response->statusCode === 413 && $oversize['data']['error'] === 'report_too_large', 'Report size bound enforced');
+    @unlink($reportPath);
+    $call(['file' => 'availability-item-audit.json']);
+    logsAssert($app->response->statusCode === 404, 'Absent report returns source unavailable');
     $module->remoteLogs = [];
-    $call();
-    logsAssert($app->response->statusCode === 404, 'Other installations disabled by default');
+    $disabled = $call();
+    logsAssert($app->response->statusCode === 404 && $disabled['data']['error'] === 'disabled', 'Other installations disabled by default');
     $client = new RemoteLogsClient();
     $config = ['endpoint' => 'https://fixture.invalid/regionsync/logs', 'token' => $token];
     $parameters = ['file' => 'app.log', 'route' => '/cart/site/add', 'id' => '42'];
@@ -158,6 +183,18 @@ try {
         return ['status' => 200, 'body' => json_encode($result)];
     });
     logsAssert($received === $result, 'Client verifies response contract');
+    $receivedReport = $client->query($config, ['file' => 'availability-item-audit.json'], function () use ($report) {
+        return ['status' => 200, 'body' => json_encode($report)];
+    });
+    logsAssert(json_encode($receivedReport['data']['document']) === $auditDocument, 'Client preserves JSON report structure');
+    try {
+        $client->query($config, [], function () use ($disabled) {
+            return ['status' => 404, 'body' => json_encode($disabled)];
+        });
+        throw new LogicException('Client allowed a disabled endpoint.');
+    } catch (RuntimeException $e) {
+        logsAssert(strpos($e->getMessage(), 'HTTP 404, disabled') !== false, 'Client distinguishes a disabled API from a missing file');
+    }
     logsThrows(function () use ($client, $config, $parameters) {
         $client->query($config, $parameters, function () { return ['status' => 302, 'body' => '']; });
     }, 'Redirect response rejected');
@@ -200,6 +237,7 @@ try {
         unlink($file);
     }
     @unlink($directory . '/payment.jsonl');
+    @unlink($directory . '/availability-item-audit.json');
     rmdir($directory . '/config');
     rmdir($directory);
 }

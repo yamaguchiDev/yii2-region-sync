@@ -32,16 +32,28 @@ final class RemoteLogsClient
         }
         $result = $transport === null ? $this->request($url, $token) : $transport($url, $token);
         $status = $result['status'] ?? 0;
-        $data = json_decode($result['body'] ?? '', true);
+        $body = $result['body'] ?? '';
+        $data = json_decode($body, true);
         if ($status !== 200 || !is_array($data) || !isset($data['data']) || !is_array($data['data'])
             || !DiagnosticLogs::isTrace($data['request_id'] ?? null) || isset($data['data']['error'])) {
-            throw new \RuntimeException('Remote logs API failed (HTTP ' . (int)$status . ').');
+            $error = $data['data']['error'] ?? null;
+            $known = ['disabled', 'method_not_allowed', 'https_required', 'unauthorized', 'invalid_parameters',
+                'invalid_filter', 'source_unavailable', 'report_too_large', 'invalid_json_report', 'diagnostics_unavailable'];
+            $reason = in_array($error, $known, true) ? ', ' . $error : '';
+            throw new \RuntimeException('Remote logs API failed (HTTP ' . (int)$status . $reason . ').');
         }
         if (isset($parameters['file'])) {
             $filter = array_intersect_key($parameters, array_flip(['route', 'id', 'trace_id', 'request_id']));
-            if (($data['data']['file'] ?? null) !== $parameters['file']
-                || !isset($data['data']['events']) || !is_array($data['data']['events'])
-                || ($data['data']['filter'] ?? null) !== $filter) {
+            if (($data['data']['file'] ?? null) !== $parameters['file']) {
+                throw new \RuntimeException('Remote logs API returned a different file.');
+            }
+            if (($data['data']['format'] ?? null) === 'json') {
+                if ($filter || !is_array($data['data']['document'] ?? null)) {
+                    throw new \RuntimeException('Remote logs API returned an invalid report or ignored a filter.');
+                }
+                // Preserve JSON objects even when they are empty or have numeric keys.
+                $data['data']['document'] = json_decode($body)->data->document;
+            } elseif (!is_array($data['data']['events'] ?? null) || ($data['data']['filter'] ?? null) !== $filter) {
                 throw new \RuntimeException('Remote logs API returned a different file or filter.');
             }
         } elseif (!isset($data['data']['sources']) || !is_array($data['data']['sources'])) {
@@ -74,7 +86,8 @@ final class RemoteLogsClient
                 },
             ]);
             if (curl_exec($handle) === false) {
-                throw new \RuntimeException('Remote logs transport error: cURL ' . curl_errno($handle) . '.');
+                throw new \RuntimeException('Remote logs transport error: cURL ' . curl_errno($handle)
+                    . ' (' . curl_error($handle) . ').');
             }
             return ['status' => (int)curl_getinfo($handle, CURLINFO_HTTP_CODE), 'body' => $body];
         } finally {

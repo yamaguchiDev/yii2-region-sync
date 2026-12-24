@@ -69,14 +69,19 @@ final class LogsController extends Controller
                 $source['path'] = Yii::getAlias($source['path']);
             }
             unset($source);
-            $logs = new DiagnosticLogs($sources);
+            $root = isset($config['sourceRoot']) ? Yii::getAlias($config['sourceRoot']) : null;
+            $logs = new DiagnosticLogs($sources, $root);
             return $reply(200, $file === null
                 ? ['sources' => $logs->catalog()]
-                : $logs->recent($file, (int)$limit, $filter));
+                : $logs->read($file, (int)$limit, $filter));
         } catch (\InvalidArgumentException $e) {
             return $reply(400, ['error' => 'invalid_filter']);
         } catch (\OutOfBoundsException $e) {
             return $reply(404, ['error' => 'source_unavailable']);
+        } catch (\LengthException $e) {
+            return $reply(413, ['error' => 'report_too_large']);
+        } catch (\DomainException $e) {
+            return $reply(422, ['error' => 'invalid_json_report']);
         } catch (\Throwable $e) {
             // Never reflect exception messages, configured paths or credentials.
             return $reply(503, ['error' => 'diagnostics_unavailable']);
