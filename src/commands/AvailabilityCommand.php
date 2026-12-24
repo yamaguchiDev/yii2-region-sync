@@ -6,6 +6,7 @@ use Yii;
 use yii\console\Controller;
 use yii\console\ExitCode;
 use yii\httpclient\Client;
+use yamaguchi\regionsync\services\AvailabilityItemAudit;
 use yamaguchi\regionsync\services\AvailabilitySyncService;
 use yamaguchi\regionsync\traits\SignedRequestTrait;
 
@@ -92,12 +93,7 @@ class AvailabilityCommand extends Controller
         /** @var \yamaguchi\regionsync\RegionSyncModule $module */
         $module = Yii::$app->getModule('regionsync');
 
-        // Получаем список всех активных городов из таблицы new_storage_city
-        // или напрямую с главного сайта (если local таблица пуста)
-        $cities = \Yii::$app->db->createCommand(
-            'SELECT geo_city_id, COALESCE(geo_location_name, system_name, geo_city_id) as name
-             FROM {{%new_storage_city}} ORDER BY geo_city_id'
-        )->queryAll();
+        $cities = $this->syncCities();
 
         if (empty($cities)) {
             $this->stderr("[SyncAll] Таблица new_storage_city пуста. Добавьте города или сначала запустите sync для одного города." . PHP_EOL);
@@ -141,6 +137,57 @@ class AvailabilityCommand extends Controller
         $this->stdout("[SyncAll] Завершено за {$elapsed}с. OK=$ok ОШИБОК=$errors" . PHP_EOL);
 
         return $errors > 0 ? ExitCode::UNSPECIFIED_ERROR : ExitCode::OK;
+    }
+
+    /**
+     * Сравнивает существующие itemId с текущими ответами донора без импорта.
+     * Без аргумента проверяет все города, которые обходит sync-all.
+     */
+    public function actionAuditItemIds(int $geoCityId = null): int
+    {
+        if ($geoCityId !== null && $geoCityId <= 0) {
+            $this->stderr("Укажите положительный geoCityId или вызовите команду без аргумента.\n");
+            return ExitCode::USAGE;
+        }
+        $module = Yii::$app->getModule('regionsync');
+        $cities = $geoCityId === null ? $this->syncCities() : [['geo_city_id' => $geoCityId]];
+        if (!$cities) {
+            $this->stderr("Таблица new_storage_city пуста: sync-all не имеет городов для проверки.\n");
+            return ExitCode::DATAERR;
+        }
+
+        $audit = new AvailabilityItemAudit();
+        $checked = [];
+        foreach ($cities as $index => $city) {
+            $cityId = (int)$city['geo_city_id'];
+            if ($index > 0) {
+                usleep(200000);
+            }
+            $snapshot = $this->createAuditService($module->apiHost, $cityId)->loadSnapshot();
+            if (!$snapshot['success']) {
+                $this->stderr("Отчёт не сформирован: geo_city_id={$cityId}: {$snapshot['message']}\n");
+                return ExitCode::UNSPECIFIED_ERROR;
+            }
+            $audit->addSnapshot($snapshot['data']);
+            $checked[] = $cityId;
+        }
+
+        $report = ['geo_city_ids' => $checked] + $audit->report();
+        $this->stdout(json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . PHP_EOL);
+        return ExitCode::OK;
+    }
+
+    protected function createAuditService(string $apiHost, int $geoCityId): AvailabilitySyncService
+    {
+        return new AvailabilitySyncService($apiHost, $geoCityId);
+    }
+
+    private function syncCities(): array
+    {
+        return Yii::$app->db->createCommand(
+            'SELECT geo_city_id, COALESCE(geo_location_name, system_name, geo_city_id) as name
+             FROM {{%new_storage_city}} ORDER BY geo_city_id'
+        )->queryAll();
     }
 
     /**

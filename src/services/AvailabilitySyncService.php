@@ -63,60 +63,19 @@ class AvailabilitySyncService
      */
     public function sync(): array
     {
-        // 1. Получаем данные с главного сайта
-        $data = $this->fetchData();
-        if ($data === null) {
-            return ['success' => false, 'message' => 'Не удалось получить данные с главного сайта', 'counts' => []];
+        $snapshot = $this->loadSnapshot();
+        if (!$snapshot['success']) {
+            return ['success' => false, 'message' => $snapshot['message'], 'counts' => []];
         }
-        // Only a complete snapshot for the requested city may replace its previous stock.
-        if (!isset($data['storage_city']['geo_city_id'])
-            || (int)$data['storage_city']['geo_city_id'] !== $this->geoCityId
-            || !isset($data['storage_place'], $data['storage_item'], $data['storage_place_product'])
-            || !is_array($data['storage_place']) || !is_array($data['storage_item']) || !is_array($data['storage_place_product'])) {
-            return ['success' => false, 'message' => 'Некорректный snapshot наличия для города', 'counts' => []];
-        }
-        $placeIds = [];
+        $data = $snapshot['data'];
         $stockCityId = (int)($data['storage_city']['loc_city_id'] ?? 0) ?: $this->geoCityId;
         $hasFlags = ($data['availabilitySchemaVersion'] ?? 1) >= 2;
-        if ($hasFlags) {
-            $schema = Yii::$app->db->getTableSchema('{{%new_storage_item}}');
-            $citySchema = Yii::$app->db->getTableSchema('{{%new_storage_city}}');
-            if (!isset($schema->columns['discontinued'], $schema->columns['is_preorder'], $schema->columns['low_stock_as_available'], $citySchema->columns['loc_city_id'])) {
-                return ['success' => false, 'message' => 'Apply migration m261029_140000_availability_source_metadata', 'counts' => []];
-            }
-            if (!isset($data['availability_flags']) || !is_array($data['availability_flags'])) {
-                return ['success' => false, 'message' => 'Snapshot has no availability flags', 'counts' => []];
-            }
-            foreach ($data['availability_flags'] as $flag) {
-                if (!isset($flag['item_id'], $flag['discontinued'], $flag['is_preorder'], $flag['low_stock_as_available'])
-                    || (int)$flag['item_id'] <= 0
-                    || !in_array($flag['discontinued'], [0, 1, '0', '1'], true)
-                    || !in_array($flag['is_preorder'], [0, 1, '0', '1'], true)
-                    || !in_array($flag['low_stock_as_available'], [0, 1, '0', '1'], true)) {
-                    return ['success' => false, 'message' => 'Invalid availability flags', 'counts' => []];
-                }
-            }
-        }
-        foreach ($data['storage_place'] as $place) {
-            if (empty($place['place_id']) || !isset($place['geo_city_id'])
-                || ((int)$place['geo_city_id'] !== $stockCityId && (int)$place['place_id'] !== 5514)) {
-                return ['success' => false, 'message' => 'Склад не относится к запрошенному городу', 'counts' => []];
-            }
-            $placeIds[(int)$place['place_id']] = true;
-        }
-        foreach ($data['storage_place_product'] as $row) {
-            if (!isset($row['place_id'], $row['item_id'], $row['quantity'])
-                || !isset($placeIds[(int)$row['place_id']]) || (int)$row['item_id'] <= 0 || !is_numeric($row['quantity'])) {
-                return ['success' => false, 'message' => 'Некорректная строка остатков', 'counts' => []];
-            }
-        }
 
-        // 2. Сохраняем данные в локальные таблицы
         $counts = [];
         $transaction = Yii::$app->db->beginTransaction();
         try {
-            $counts['new_storage_place']         = $this->upsertStoragePlaces($data['storage_place'] ?? []);
-            $counts['new_storage_item']          = $this->upsertStorageItems($data['storage_item'] ?? []);
+            $counts['new_storage_place'] = $this->upsertStoragePlaces($data['storage_place']);
+            $counts['new_storage_item'] = $this->upsertStorageItems($data['storage_item']);
             if ($hasFlags) {
                 $counts['availability_flags'] = $this->upsertAvailabilityFlags($data['availability_flags']);
             }
@@ -125,10 +84,9 @@ class AvailabilitySyncService
                 ->where(['or', ['geo_city_id' => [$this->geoCityId, $stockCityId]], ['place_id' => 5514]])->column();
             Yii::$app->db->createCommand()->update('{{%new_storage_place_product}}', ['quantity' => 0],
                 ['place_id' => $scope])->execute();
-            $counts['new_storage_place_product'] = $this->upsertStoragePlaceProducts($data['storage_place_product'] ?? []);
-            $this->upsertStorageCity($data['storage_city'] ?? []);
+            $counts['new_storage_place_product'] = $this->upsertStoragePlaceProducts($data['storage_place_product']);
+            $this->upsertStorageCity($data['storage_city']);
 
-            // Обновляем timestamp
             Yii::$app->db->createCommand(
                 'UPDATE {{%new_storage_city}} SET products_updated_at = NOW(), places_updated_at = NOW() WHERE geo_city_id = :id',
                 [':id' => $this->geoCityId]
@@ -141,7 +99,6 @@ class AvailabilitySyncService
             return ['success' => false, 'message' => $e->getMessage(), 'counts' => []];
         }
 
-        // 3. Сбрасываем кэш
         try {
             $cache = Yii::$app->cache ?? null;
             if ($cache) {
@@ -152,6 +109,63 @@ class AvailabilitySyncService
         }
 
         return ['success' => true, 'message' => 'OK', 'counts' => $counts];
+    }
+
+    /** Fetch and validate the same snapshot used by sync(), without importing it. */
+    public function loadSnapshot(): array
+    {
+        $data = $this->fetchData();
+        if ($data === null) {
+            return ['success' => false, 'message' => 'Не удалось получить данные с главного сайта'];
+        }
+        // Only a complete snapshot for the requested city may replace its previous stock.
+        if (!isset($data['storage_city']['geo_city_id'])
+            || (int)$data['storage_city']['geo_city_id'] !== $this->geoCityId
+            || !isset($data['storage_place'], $data['storage_item'], $data['storage_place_product'])
+            || !is_array($data['storage_place']) || !is_array($data['storage_item']) || !is_array($data['storage_place_product'])) {
+            return ['success' => false, 'message' => 'Некорректный snapshot наличия для города'];
+        }
+        $placeIds = [];
+        $stockCityId = (int)($data['storage_city']['loc_city_id'] ?? 0) ?: $this->geoCityId;
+        $hasFlags = ($data['availabilitySchemaVersion'] ?? 1) >= 2;
+        if ($hasFlags) {
+            $schema = Yii::$app->db->getTableSchema('{{%new_storage_item}}');
+            $citySchema = Yii::$app->db->getTableSchema('{{%new_storage_city}}');
+            if (!isset($schema->columns['discontinued'], $schema->columns['is_preorder'], $schema->columns['low_stock_as_available'], $citySchema->columns['loc_city_id'])) {
+                return ['success' => false, 'message' => 'Apply migration m261029_140000_availability_source_metadata'];
+            }
+            if (!isset($data['availability_flags']) || !is_array($data['availability_flags'])) {
+                return ['success' => false, 'message' => 'Snapshot has no availability flags'];
+            }
+            foreach ($data['availability_flags'] as $flag) {
+                if (!isset($flag['item_id'], $flag['discontinued'], $flag['is_preorder'], $flag['low_stock_as_available'])
+                    || (int)$flag['item_id'] <= 0
+                    || !in_array($flag['discontinued'], [0, 1, '0', '1'], true)
+                    || !in_array($flag['is_preorder'], [0, 1, '0', '1'], true)
+                    || !in_array($flag['low_stock_as_available'], [0, 1, '0', '1'], true)) {
+                    return ['success' => false, 'message' => 'Invalid availability flags'];
+                }
+            }
+        }
+        foreach ($data['storage_place'] as $place) {
+            if (empty($place['place_id']) || !isset($place['geo_city_id'])
+                || ((int)$place['geo_city_id'] !== $stockCityId && (int)$place['place_id'] !== 5514)) {
+                return ['success' => false, 'message' => 'Склад не относится к запрошенному городу'];
+            }
+            $placeIds[(int)$place['place_id']] = true;
+        }
+        foreach ($data['storage_item'] as $item) {
+            if (!isset($item['item_id']) || !is_numeric($item['item_id']) || (int)$item['item_id'] <= 0) {
+                return ['success' => false, 'message' => 'Некорректный itemId в справочнике наличия'];
+            }
+        }
+        foreach ($data['storage_place_product'] as $row) {
+            if (!isset($row['place_id'], $row['item_id'], $row['quantity'])
+                || !isset($placeIds[(int)$row['place_id']]) || (int)$row['item_id'] <= 0 || !is_numeric($row['quantity'])) {
+                return ['success' => false, 'message' => 'Некорректная строка остатков'];
+            }
+        }
+        return ['success' => true, 'message' => 'OK', 'data' => $data];
     }
 
     /**
