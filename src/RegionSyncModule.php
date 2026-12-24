@@ -51,6 +51,9 @@ class RegionSyncModule extends Module
     /** @var array site_key aliases for the donor's storage_city.system_name. */
     public $siteCityAliases = ['spb' => 'piter'];
 
+    /** Opt-in diagnostic API; independent of donor credentials. See docs/remote-logs.md. */
+    public $remoteLogs = [];
+
     /**
      * @inheritdoc
      */

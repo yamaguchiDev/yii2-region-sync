@@ -193,6 +193,14 @@ class PriceImporter
         $itemIds = [];
         $skippedItems = [];
         $withoutItemId = 0;
+        // The export may be a full API URL. Admin links belong to its origin, not the receiver.
+        $source = parse_url($sourceUrl);
+        $origin = '';
+        if (is_array($source) && isset($source['scheme'], $source['host'])
+            && in_array(strtolower($source['scheme']), ['http', 'https'], true)) {
+            $origin = $source['scheme'] . '://' . $source['host']
+                . (isset($source['port']) ? ':' . $source['port'] : '');
+        }
 
         foreach ($items as $index => $item) {
             if (is_array($item) && !empty($item['itemId'])) {
@@ -201,10 +209,46 @@ class PriceImporter
             }
 
             $withoutItemId++;
-            $skippedItems[] = [
+            $reasonCode = 'item_id_missing';
+            $reason = 'В записи донора отсутствует поле itemId; сопоставление с локальным вариантом невозможно.';
+            if (!is_array($item)) {
+                $reasonCode = 'invalid_record';
+                $reason = 'Выгрузка содержит запись не в формате объекта товара.';
+            } elseif (array_key_exists('itemId', $item)) {
+                if ($item['itemId'] === null) {
+                    $reasonCode = 'item_id_null';
+                    $reason = 'У варианта донора itemId=null; не задан идентификатор SKU.';
+                } elseif ($item['itemId'] === '') {
+                    $reasonCode = 'item_id_empty';
+                    $reason = 'У варианта донора itemId — пустая строка; не задан идентификатор SKU.';
+                } elseif ($item['itemId'] === 0 || $item['itemId'] === '0' || $item['itemId'] === 0.0) {
+                    $reasonCode = 'item_id_zero';
+                    $reason = 'У варианта донора itemId=0; нулевой SKU нельзя сопоставить с локальным вариантом.';
+                } else {
+                    $reasonCode = 'item_id_empty_value';
+                    $reason = 'Поле itemId содержит пустое значение (false или пустой массив).';
+                }
+            }
+            $productId = is_array($item) ? ($item['productId'] ?? null) : null;
+            $hasProductId = (is_int($productId) || is_string($productId))
+                && preg_match('/^[1-9][0-9]*$/D', (string)$productId);
+            $skipped = [
+                'number' => $withoutItemId,
                 'index' => $index,
+                'reason_code' => $reasonCode,
+                'reason' => $reason,
+                'source_product_id' => $productId,
+                'source_variant_id' => is_array($item) ? ($item['id'] ?? null) : null,
+                'admin_url' => $origin !== '' && $hasProductId
+                    ? $origin . '/product/admin/update/' . $productId : null,
                 'item' => $item,
             ];
+            if ($skipped['admin_url'] === null) {
+                $skipped['admin_link_note'] = !$hasProductId
+                    ? 'Ссылка недоступна: в выгрузке нет корректного productId товара донора.'
+                    : 'Ссылка недоступна: не удалось определить адрес донора.';
+            }
+            $skippedItems[] = $skipped;
         }
 
         try {
@@ -233,19 +277,12 @@ class PriceImporter
 
             if (!empty($skippedItems)) {
                 $skippedLogFile = $logDir . DIRECTORY_SEPARATOR . 'regionsync-price-skipped-without-item-id.log';
-                file_put_contents(
-                    $skippedLogFile,
-                    sprintf('[%s] source=%s skipped_without_item_id=%d', $date, $sourceUrl, count($skippedItems)) . PHP_EOL,
-                    FILE_APPEND | LOCK_EX
-                );
-
+                $skippedLog = sprintf('[%s] source=%s skipped_without_item_id=%d', $date, $origin, count($skippedItems)) . PHP_EOL;
                 foreach ($skippedItems as $skippedItem) {
-                    file_put_contents(
-                        $skippedLogFile,
-                        json_encode($skippedItem, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . PHP_EOL,
-                        FILE_APPEND | LOCK_EX
-                    );
+                    $skippedLog .= json_encode($skippedItem, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . PHP_EOL;
                 }
+                // Keep one run together so records remain ordered even with concurrent launches.
+                file_put_contents($skippedLogFile, $skippedLog, FILE_APPEND | LOCK_EX);
             }
         } catch (\Exception $e) {
             Yii::warning('Не удалось записать лог itemId импорта цен: ' . $e->getMessage(), __METHOD__);
