@@ -83,9 +83,19 @@ class DashboardController extends Controller
         }
         try {
             $result = (new AvailabilitySyncService($this->module->apiHost, (int)$cityId))->sync();
-            Yii::$app->session->setFlash(!empty($result['success']) ? 'success' : 'error',
-                !empty($result['success']) ? 'Остатки синхронизированы для geoCityId ' . $cityId
-                    : 'Не удалось синхронизировать остатки.');
+            if (!empty($result['success'])) {
+                $message = 'Остатки синхронизированы для geoCityId ' . $cityId;
+                $counts = $result['counts'];
+                if (isset($counts['published_updated'])) {
+                    $message .= '. Публикаций обновлено: ' . $counts['published_updated']
+                        . '; конфликтов: ' . $counts['publication_conflicts'];
+                } elseif (isset($counts['publication_not_in_snapshot'])) {
+                    $message .= '. Донор не передал статусы публикации.';
+                }
+                Yii::$app->session->setFlash('success', $message);
+            } else {
+                Yii::$app->session->setFlash('error', 'Не удалось синхронизировать остатки.');
+            }
         } catch (\Throwable $exception) {
             Yii::error('Availability sync failed: ' . get_class($exception) . ' ' . $exception->getMessage(), __METHOD__);
             Yii::$app->session->setFlash('error', 'Ошибка синхронизации остатков.');

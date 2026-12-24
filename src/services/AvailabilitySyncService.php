@@ -3,6 +3,7 @@
 namespace yamaguchi\regionsync\services;
 
 use Yii;
+use yii\db\Query;
 use yii\httpclient\Client;
 use yamaguchi\regionsync\models\availability\StorageCity;
 use yamaguchi\regionsync\traits\SignedRequestTrait;
@@ -69,14 +70,15 @@ class AvailabilitySyncService
         }
         $data = $snapshot['data'];
         $stockCityId = (int)($data['storage_city']['loc_city_id'] ?? 0) ?: $this->geoCityId;
-        $hasFlags = ($data['availabilitySchemaVersion'] ?? 1) >= 2;
+        $schemaVersion = (int)($data['availabilitySchemaVersion'] ?? 1);
+        $importPublication = Yii::$app->getModule('regionsync')->importAvailabilityPublication ?? false;
 
         $counts = [];
         $transaction = Yii::$app->db->beginTransaction();
         try {
             $counts['new_storage_place'] = $this->upsertStoragePlaces($data['storage_place']);
             $counts['new_storage_item'] = $this->upsertStorageItems($data['storage_item']);
-            if ($hasFlags) {
+            if ($schemaVersion >= 2) {
                 $counts['availability_flags'] = $this->upsertAvailabilityFlags($data['availability_flags']);
             }
             // API exports only positive quantities. Missing rows mean zero, including Moscow delivery stock.
@@ -85,6 +87,13 @@ class AvailabilitySyncService
             Yii::$app->db->createCommand()->update('{{%new_storage_place_product}}', ['quantity' => 0],
                 ['place_id' => $scope])->execute();
             $counts['new_storage_place_product'] = $this->upsertStoragePlaceProducts($data['storage_place_product']);
+            if ($importPublication) {
+                if ($schemaVersion >= 3) {
+                    $counts += $this->updateStockedPublication($data['storage_place_product'], $data['availability_flags']);
+                } else {
+                    $counts['publication_not_in_snapshot'] = 1;
+                }
+            }
             $this->upsertStorageCity($data['storage_city']);
 
             Yii::$app->db->createCommand(
@@ -127,8 +136,8 @@ class AvailabilitySyncService
         }
         $placeIds = [];
         $stockCityId = (int)($data['storage_city']['loc_city_id'] ?? 0) ?: $this->geoCityId;
-        $hasFlags = ($data['availabilitySchemaVersion'] ?? 1) >= 2;
-        if ($hasFlags) {
+        $schemaVersion = (int)($data['availabilitySchemaVersion'] ?? 1);
+        if ($schemaVersion >= 2) {
             $schema = Yii::$app->db->getTableSchema('{{%new_storage_item}}');
             $citySchema = Yii::$app->db->getTableSchema('{{%new_storage_city}}');
             if (!isset($schema->columns['discontinued'], $schema->columns['is_preorder'], $schema->columns['low_stock_as_available'], $citySchema->columns['loc_city_id'])) {
@@ -144,6 +153,10 @@ class AvailabilitySyncService
                     || !in_array($flag['is_preorder'], [0, 1, '0', '1'], true)
                     || !in_array($flag['low_stock_as_available'], [0, 1, '0', '1'], true)) {
                     return ['success' => false, 'message' => 'Invalid availability flags'];
+                }
+                if ($schemaVersion >= 3 && (!array_key_exists('published', $flag)
+                    || !in_array($flag['published'], [0, 1, '0', '1', null], true))) {
+                    return ['success' => false, 'message' => 'Invalid publication status in availability flags'];
                 }
             }
         }
@@ -309,6 +322,72 @@ class AvailabilitySyncService
             ])->execute();
         }
         return count($flags);
+    }
+
+    private function updateStockedPublication(array $stockRows, array $flags): array
+    {
+        $stocked = [];
+        foreach ($stockRows as $row) {
+            if ((int)$row['quantity'] > 0) {
+                $stocked[(int)$row['item_id']] = true;
+            }
+        }
+        $publication = [];
+        foreach ($flags as $flag) {
+            $itemId = (int)$flag['item_id'];
+            $value = $flag['published'] === null ? null : (int)$flag['published'];
+            if (array_key_exists($itemId, $publication) && $publication[$itemId] !== $value) {
+                $value = null;
+            }
+            $publication[$itemId] = $value;
+        }
+
+        $candidates = [];
+        foreach (array_chunk(array_keys(array_intersect_key($stocked, $publication)), 500) as $itemIds) {
+            $productIds = (new Query())->select('v.productId')->distinct()
+                ->from(['v' => '{{%new_product_variant}}'])
+                ->innerJoin(['g' => '{{%goods}}'], 'g.id = v.productId')
+                ->where(['v.itemId' => $itemIds])->column();
+            $candidates += array_fill_keys($productIds, true);
+        }
+
+        // Check all mapped variants of the selected products before changing publication.
+        $products = [];
+        foreach (array_chunk(array_keys($candidates), 500) as $productIds) {
+            $variants = (new Query())->select(['productId', 'itemId'])->distinct()
+                ->from('{{%new_product_variant}}')->where(['productId' => $productIds])->all();
+            foreach ($variants as $variant) {
+                $productId = (int)$variant['productId'];
+                $itemId = (int)$variant['itemId'];
+                if (!array_key_exists($itemId, $publication)) {
+                    continue;
+                }
+                $value = $publication[$itemId];
+                if (array_key_exists($productId, $products) && $products[$productId] !== $value) {
+                    $value = null;
+                }
+                $products[$productId] = $value;
+            }
+        }
+
+        $byStatus = [[], []];
+        $conflicts = 0;
+        foreach ($products as $productId => $value) {
+            if ($value === null) {
+                $conflicts++;
+            } else {
+                $byStatus[$value][] = $productId;
+            }
+        }
+        $updated = 0;
+        foreach ($byStatus as $value => $productIds) {
+            foreach (array_chunk($productIds, 500) as $ids) {
+                $updated += Yii::$app->db->createCommand()->update('{{%goods}}', ['published' => $value], [
+                    'and', ['id' => $ids], ['or', ['published' => null], ['<>', 'published', $value]],
+                ])->execute();
+            }
+        }
+        return ['published_updated' => $updated, 'publication_conflicts' => $conflicts];
     }
 
     /**

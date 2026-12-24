@@ -47,6 +47,8 @@ class RegionSyncModule extends Module
     /** Set to false where prices are supplied by a local currency feed. */
     public $importDonorPrices = true;
     public $importPricePublication = true;
+    /** Opt in to syncing publication of stocked goods from the donor snapshot (v3 or newer). */
+    public $importAvailabilityPublication = false;
 
     /** @var array site_key aliases for the donor's storage_city.system_name. */
     public $siteCityAliases = ['spb' => 'piter'];

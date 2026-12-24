@@ -25,19 +25,22 @@ final class AvailabilityItemAudit
         }
     }
 
-    public function report(): array
+    public function report(bool $publishedOnly = false): array
     {
         $catalog = [];
-        $variants = (new Query())->select(['itemId', 'productId'])->distinct()
-            ->from('{{%new_product_variant}}')->where(['>', 'itemId', 0])->all();
-        foreach ($variants as $variant) {
+        $variants = (new Query())->select(['v.itemId', 'v.productId'])->distinct()
+            ->from(['v' => '{{%new_product_variant}}'])->where(['>', 'v.itemId', 0]);
+        if ($publishedOnly) {
+            $variants->innerJoin(['g' => '{{%goods}}'], 'g.id = v.productId')->andWhere(['g.published' => 1]);
+        }
+        foreach ($variants->all() as $variant) {
             $catalog[(int)$variant['itemId']][] = (int)$variant['productId'];
         }
         $storage = (new Query())->select('item_id')->from('{{%new_storage_item}}')->where(['>', 'item_id', 0])
             ->union((new Query())->select('item_id')->from('{{%new_storage_place_product}}')->where(['>', 'item_id', 0]))
             ->column();
         $storage = array_fill_keys(array_map('intval', $storage), true);
-        $local = $catalog + $storage;
+        $local = $publishedOnly ? $catalog : $catalog + $storage;
         $missing = array_diff_key($local, $this->received['storage_place_product']);
         ksort($missing, SORT_NUMERIC);
 

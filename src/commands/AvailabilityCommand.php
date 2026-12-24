@@ -38,6 +38,18 @@ class AvailabilityCommand extends Controller
 
     public $defaultAction = 'sync';
 
+    /** @var bool Ограничить аудит товарами с goods.published = 1. */
+    public $publishedOnly = false;
+
+    public function options($actionID)
+    {
+        $options = parent::options($actionID);
+        if ($actionID === 'audit-item-ids') {
+            $options[] = 'publishedOnly';
+        }
+        return $options;
+    }
+
     /**
      * Синхронизирует данные наличия с главного сайта.
      *
@@ -59,7 +71,7 @@ class AvailabilityCommand extends Controller
         $this->stdout("[AvailabilitySync] Старт синхронизации для geo_city_id={$cityId}" . PHP_EOL);
         $this->stdout("[AvailabilitySync] Хост: {$module->apiHost}" . PHP_EOL);
 
-        $service = new AvailabilitySyncService($module->apiHost, $cityId);
+        $service = $this->createAvailabilityService($module->apiHost, $cityId);
         $result  = $service->sync();
 // ... (остальное без изменений)
 
@@ -73,6 +85,10 @@ class AvailabilityCommand extends Controller
         $this->stdout("  new_storage_place:         " . ($counts['new_storage_place'] ?? 0) . " записей" . PHP_EOL);
         $this->stdout("  new_storage_item:          " . ($counts['new_storage_item'] ?? 0) . " записей" . PHP_EOL);
         $this->stdout("  new_storage_place_product: " . ($counts['new_storage_place_product'] ?? 0) . " записей" . PHP_EOL);
+        $publication = $this->publicationSummary($counts);
+        if ($publication !== '') {
+            $this->stdout("  " . $publication . PHP_EOL);
+        }
         $this->stdout("[AvailabilitySync] Завершено " . date('Y-m-d H:i:s') . PHP_EOL);
 
         return ExitCode::OK;
@@ -112,7 +128,7 @@ class AvailabilityCommand extends Controller
 
             $this->stdout("[SyncAll] Синхронизация: $name (geo_city_id=$geoCityId) ... ");
 
-            $service = new AvailabilitySyncService($module->apiHost, $geoCityId);
+            $service = $this->createAvailabilityService($module->apiHost, $geoCityId);
             $result  = $service->sync();
 
             if ($result['success']) {
@@ -121,6 +137,7 @@ class AvailabilityCommand extends Controller
                     . " place=" . ($c['new_storage_place']         ?? 0)
                     . " item=" . ($c['new_storage_item']          ?? 0)
                     . " product=" . ($c['new_storage_place_product'] ?? 0)
+                    . $this->publicationSummary($c)
                     . PHP_EOL
                 );
                 $ok++;
@@ -137,6 +154,14 @@ class AvailabilityCommand extends Controller
         $this->stdout("[SyncAll] Завершено за {$elapsed}с. OK=$ok ОШИБОК=$errors" . PHP_EOL);
 
         return $errors > 0 ? ExitCode::UNSPECIFIED_ERROR : ExitCode::OK;
+    }
+
+    private function publicationSummary(array $counts): string
+    {
+        if (isset($counts['published_updated'])) {
+            return " published_updated={$counts['published_updated']} publication_conflicts={$counts['publication_conflicts']}";
+        }
+        return isset($counts['publication_not_in_snapshot']) ? ' publication_not_in_snapshot=1' : '';
     }
 
     /**
@@ -163,7 +188,7 @@ class AvailabilityCommand extends Controller
             if ($index > 0) {
                 usleep(200000);
             }
-            $snapshot = $this->createAuditService($module->apiHost, $cityId)->loadSnapshot();
+            $snapshot = $this->createAvailabilityService($module->apiHost, $cityId)->loadSnapshot();
             if (!$snapshot['success']) {
                 $this->stderr("Отчёт не сформирован: geo_city_id={$cityId}: {$snapshot['message']}\n");
                 return ExitCode::UNSPECIFIED_ERROR;
@@ -172,12 +197,13 @@ class AvailabilityCommand extends Controller
             $checked[] = $cityId;
         }
 
-        $report = ['geo_city_ids' => $checked] + $audit->report();
+        $report = ['geo_city_ids' => $checked, 'published_only' => $this->publishedOnly]
+            + $audit->report($this->publishedOnly);
         $this->stdout(json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . PHP_EOL);
         return ExitCode::OK;
     }
 
-    protected function createAuditService(string $apiHost, int $geoCityId): AvailabilitySyncService
+    protected function createAvailabilityService(string $apiHost, int $geoCityId): AvailabilitySyncService
     {
         return new AvailabilitySyncService($apiHost, $geoCityId);
     }
